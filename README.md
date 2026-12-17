@@ -89,37 +89,34 @@ Alignment procedure (from the original driver's docs):
    values until the lines are straight.
 3. The units are 1/600 inch.
 
-## Security
+## Repository map
 
-CUPS filters process **untrusted input** (any local user can submit
-jobs), so the raster stream is treated as hostile:
-
-- **Strict page-header validation** before any allocation or output:
-  width/height bounds, resolution bounds, and an exact consistency
-  requirement between `cupsWidth`, `cupsBitsPerPixel`, and
-  `cupsBytesPerLine`. This closes the classic GDI-driver bug class
-  where a crafted header (`cupsWidth` far larger than the scanline
-  buffer) causes heap out-of-bounds reads *and writes* during band
-  building. Rejected jobs exit before the printer is even woken up.
-- **No integer-overflow paths**: all buffer-size arithmetic is bounded
-  by the validated header (max scanline 32 KiB, max band ~2 MiB).
-- **Compiler hardening** always on: `_FORTIFY_SOURCE=3`,
-  `-fstack-protector-strong`, PIE, full RELRO, `-Wformat=2`.
-- **Verified with AddressSanitizer + UBSan + LeakSanitizer** against a
-  hostile corpus (oversized widths, zero/mismatched geometry, bad sync
-  words, truncated streams, wrong bit depths, v1/v2/v3 variants):
-  zero findings. Rerun it yourself:
-
-  ```sh
-  python3 tools/gen-hostile-raster.py /tmp/hostile
-  gcc -O1 -g -fsanitize=address,undefined -DZ33_PREAMBLE_FILENAME=\"$PWD/src/z33-preamble.bin\" \
-      -o /tmp/rasterto-asan src/rastertolxz33.c -lcupsimage -lcups
-  for f in /tmp/hostile/*.ras; do /tmp/rasterto-asan t 1 u t 1 "" < "$f" >/dev/null; done
-  ```
-
-- The installer runs as root but only builds this repo, copies files
-  into system directories, and configures the queue; it downloads
-  nothing and executes no remote content.
+```
+.
+├── Makefile                     build, install, uninstall, test, check
+├── install.sh                   build, install and set up the queue
+├── uninstall.sh                 remove the driver files (queues are kept)
+├── README.md                    this text
+├── LICENSE                      GNU GPL v2
+├── CREDITS                      authors and provenance
+├── .gitignore                   build products
+├── .github/workflows/ci.yml     build and test on every push
+├── src/
+│   ├── rastertolxz33.c          filter source (CUPS raster -> Z33 band protocol)
+│   ├── lxz33.ppd                PPD (Lexmark Z33, options, 600 dpi)
+│   ├── z33-preamble.bin         printer initialisation blob sent before each job
+│   └── lxz33.convs/.types       optional CUPS MIME definitions
+├── tools/                       development helpers, not installed
+│   ├── mkraster.c               generates a synthetic CUPS-raster page (for tests)
+│   ├── gen-hostile-raster.py    generates malformed raster streams (for tests)
+│   └── decode_z33.py            draft, not used by the tests: decodes printer data
+│                                back into dots and compares it with the raster
+├── tests/
+│   ├── run_tests.sh             the test suite (make check)
+│   └── convert_raster.py        v3 raster -> v1/v2 (format equivalence test)
+└── upstream/                    the 2005 sources this port is based on, unmodified
+                                 (also available as git tag lxx74-cups-0.8.2-z33-original)
+```
 
 ## Testing
 
@@ -156,19 +153,6 @@ CI runs the same suite on every push (`.github/workflows/ci.yml`).
   `sudo cupsctl --debug-logging`, print again, and check
   `/var/log/cups/error_log` for `rastertolxz33` debug lines. The first
   bytes sent to the printer must be `1b 2f 81 00` (the Z33 preamble).
-
-## Repository layout
-
-```
-src/rastertolxz33.c    filter source (CUPS raster -> Z33 band protocol)
-src/lxz33.ppd          PPD (Lexmark Z33, options, 600 dpi)
-src/z33-preamble.bin   printer initialisation blob sent before each job
-src/lxz33.convs/.types optional CUPS MIME definitions
-tools/mkraster.c       generates a synthetic CUPS-raster page (for tests)
-tests/                 test suite: run_tests.sh, raster version converter
-upstream/              the 2005 sources this port is based on, unmodified
-                       (also available as git tag lxx74-cups-0.8.2-z33-original)
-```
 
 ## Background & credits
 
