@@ -12,7 +12,7 @@ HARDENING  = -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fPIE -Wformat=2
 LDFLAGS   += -fPIE -Wl,-z,relro,-z,now
 LDLIBS    = -lcupsimage -lcups
 
-DRIVER_VERSION = 1.1.0
+DRIVER_VERSION = 1.1.1
 
 CUPS_SERVERBIN   := $(shell cups-config --serverbin)
 CUPS_DATADIR     := $(shell cups-config --datadir)

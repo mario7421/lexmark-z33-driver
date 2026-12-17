@@ -56,17 +56,29 @@ emit("10_trunc_pixels.ras", v3hdr(height=7017) + page(1000))
 emit("11_width_over.ras", v3hdr(width=65536, bpl=8192, height=64) + page(8192 * 64))
 # 12. valid CMYK geometry
 emit("12_cmyk_valid.ras", v3hdr(colorspace=6, bpp=4, width=4958, bpl=2479, height=64) + page(2479 * 64))
-# 13. v1 sync attack ('RaSt' LE-written = 'tSaR' bytes + 420B header)
+# 13. v1 attack in canonical v1 framing ('tSaR' = LE 'RaSt', then a 420-byte
+#     cups_page_header_t): huge width must still be rejected
 h1 = bytearray(420)
-struct.pack_into("<I", h1, 0, 0x52615374)         # MediaClass[0..3] = sync
 struct.pack_into("<I", h1, 276, 600)              # HWResolution
+struct.pack_into("<I", h1, 280, 600)
 struct.pack_into("<I", h1, 372, 0x20000000)       # cupsWidth huge
 struct.pack_into("<I", h1, 376, 64)               # cupsHeight
 struct.pack_into("<I", h1, 388, 1)                # bpp
 struct.pack_into("<I", h1, 392, 620)              # bpl
 struct.pack_into("<I", h1, 400, 3)                # K
-emit("13_v1_attack.ras", bytes(h1) + page(620 * 64))
+emit("13_v1_attack.ras", b"tSaR" + bytes(h1) + page(620 * 64))
 # 14. huge height with truncated data (DoS/EOF path)
 emit("14_huge_height.ras", v3hdr(height=0xFFFFFF00) + page(620 * 10))
+
+# 15. valid side 1, then a hostile side 2. Pages 2..n carry no sync word in a
+#     real gstoraster stream, so this is exactly how a bad page header arrives.
+#     Expected: rejected (non-zero exit) after side 1, no sanitizer finding.
+emit("15_page2_attack.ras", v3hdr() + page(620 * 7017)
+     + v3hdr(width=0x40000000, height=64)[4:] + page(620 * 64))
+# 16. valid side 1, then a truncated side-2 header
+emit("16_page2_trunc_hdr.ras", v3hdr() + page(620 * 7017) + v3hdr(height=64)[4:200])
+# 17. compressed pixel data declared: the page framing (next header right after
+#     cupsHeight raw lines) only holds for cupsCompression == 0
+emit("17_compressed.ras", v3hdr(compression=1, height=64) + page(620 * 64))
 
 print("wrote", len(os.listdir(OUT)), "test cases to", OUT)

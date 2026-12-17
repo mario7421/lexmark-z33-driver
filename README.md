@@ -134,7 +134,7 @@ make check        # everything below
   SHA256. Any accidental change to the band encoding fails the test.
 - **Format equivalence**: the same page encoded as v1, v2 and v3 CUPS
   raster must produce byte-identical printer output.
-- **Hostile corpus**: 14 malformed/adversarial streams (oversized
+- **Hostile corpus**: 17 malformed/adversarial streams (oversized
   widths, geometry mismatches, bad sync words, truncations, wrong bit
   depths) run through an AddressSanitizer+UBSan build — memory-safety
   findings or unclean rejections fail the test.

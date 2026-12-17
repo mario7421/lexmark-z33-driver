@@ -188,6 +188,7 @@ typedef unsigned char byte;
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <setjmp.h>
+#include <string.h>
 jmp_buf errorjmp;
 
 
@@ -221,15 +222,12 @@ typedef struct band_s
     inkline *ink;		/* pointer to array of x2-x1+1 inklines */
 } band_t;
 
-// Ghostscript offers an opportunity to avoid copying scanlines.  Since nothing is
-// documented as to when this will happen, the program must either always copy the data or
-// keep track of which scanlines were copied and which were not.  Scanlines that were
-// copied are owned by us and must be freed, other scanlines must not be freed.  For this
-// we use a bitmap.  We keep our bitmap in an array of bytes.
-
-#define bitmap_set(map, n)    ((map)[(n) >> 3] |= 1 << ((n) & 7))
-#define bitmap_clear(map, n)  ((map)[(n) >> 3] &= ~(1 << ((n) & 7)))
-#define bitmap_test(map, n)   (1 & ((map)[(n) >> 3] >> ((n) & 7)))
+// A scanline pointer in the pixbuf is either nil (an empty line) or a buffer
+// allocated by lxx74_get_bits() and owned by us: it must be lxx74_free()d when
+// the line is discarded or the pixbuf finalized.  (The original Ghostscript
+// device could also be handed borrowed scanlines, which is why it carried a
+// separate "owned" bitmap; lxx74_get_bits() here always copies, so "non-nil"
+// and "owned" are the same thing.)
 
 // The pixbuf is like a window into the page, consisting of 'height' scanlines.  The pens
 // operate on the lines in the pixbuf. Shifting the lines up in the pix->scan arrray is
@@ -240,9 +238,6 @@ typedef struct pixbuf_s
     int y;			/* vertical page coordinate of scan[0] */
     int height;			/* current number of valid pointers in scan[] */
     int maxheight;		/* capacity of scan[] */
-    byte *own;			/* pointer to bitmap; bitmap_test(own, n) is set if
-				   scan[n] is owned by us i.e., we must do
-				   lxx74_free(scan[n]). */
     byte **scan;		/* pointer to array of pointers to scanlines */
 } pixbuf_t;
 
@@ -346,68 +341,146 @@ static void inline lxx74_free(void *mem);
 
 /* ------------------------------------------------------------------
  * Port to modern CUPS (2.x):
- * Reads CUPS raster v1 and v2 page headers with plain fread() on
- * stdin, so the pixel reads in lxx74_get_bits() stay consistent on
- * the same stdio stream (the 2004 code did this too, but only
- * understood the v1 sync word; libcupsimage's read()-based buffering
- * cannot be mixed with our fread() pixel reads).
- * v1 and v2 headers share the offsets of all fields we use; v2 just
- * has 1376 extra bytes appended after byte 420.
+ * Page headers are read with plain fread() on stdin, so the pixel reads
+ * in lxx74_get_bits() stay consistent on the same stdio stream
+ * (libcupsimage's read()-based buffering cannot be mixed with our
+ * fread() pixel reads).
+ *
+ * Wire format, as libcupsimage implements it (cups/raster-stream.c,
+ * unchanged in substance since CUPS 1.x - this is what gstoraster
+ * feeds us):
+ *
+ *   - The 4-byte sync word appears ONCE, at the start of the stream,
+ *     and selects the header layout (byte sequences as written by a
+ *     little-endian producer):
+ *       'tSaR'  v1 'RaSt'  cups_page_header_t,   420 bytes
+ *       '2SaR'  v2 'RaS2'  cups_page_header2_t, 1796 bytes
+ *       '3SaR'  v3 'RaS3'  cups_page_header2_t, 1796 bytes (CUPS default)
+ *   - EVERY page, the first included, is then the bare header struct
+ *     followed by cupsHeight * cupsBytesPerLine raw pixel bytes.  Pages
+ *     2..n carry no sync word of their own.
  * ------------------------------------------------------------------ */
-#define CUPS_RASTER_SYNC_V2 0x52615332 /* 'RaS2' */
 
+/* Input stream state, fixed by the sync word at the start of the stream. */
+static struct {
+    size_t hdrlen;			/* page-header struct size; 0 until the sync word is seen */
+    int    swapped;			/* the producer uses the other byte order */
+} raster;
+
+static unsigned long long raster_pos;	/* bytes consumed from stdin so far */
+
+/* fread() on the input stream, keeping raster_pos current. */
+static size_t read_stream(FILE *f, void *buf, size_t len)
+{
+    size_t got = fread(buf, 1, len, f);
+    raster_pos += got;
+    return got;
+}
+
+/* NOTE: the CUPS_* sync constants are meant to be compared against a
+ * native-endian read, so under this big-endian parse a *normal*
+ * little-endian-host stream shows up as the REVSYNC* constant and
+ * vice versa. */
+static unsigned sync_word(const unsigned char *p)
+{
+    return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) |
+		   ((unsigned)p[2] << 8) | (unsigned)p[3];
+}
+
+/* Page-header struct size for a known sync word, 0 if unknown;
+ * *swapped is set when the producer has the other byte order. */
+static size_t sync_to_hdrlen(unsigned sync, int *swapped)
+{
+    *swapped = 0;
+    switch (sync) {
+    case CUPS_RASTER_REVSYNCv1:
+	return sizeof(cups_page_header_t);
+    case CUPS_RASTER_SYNCv1:
+	*swapped = 1;
+	return sizeof(cups_page_header_t);
+    case CUPS_RASTER_REVSYNCv2:
+    case CUPS_RASTER_REVSYNC:
+	return sizeof(cups_page_header2_t);
+    case CUPS_RASTER_SYNCv2:
+    case CUPS_RASTER_SYNC:
+	*swapped = 1;
+	return sizeof(cups_page_header2_t);
+    default:
+	return 0;
+    }
+}
+
+/* Byte-swap the 32-bit words of a header written on the other endianness
+ * (everything past the four 64-byte strings is 32-bit wide). */
+static void swap_words(unsigned char *p, size_t len)
+{
+    size_t i;
+
+    for (i = 0; i + 4 <= len; i += 4) {
+	unsigned char t = p[i];
+	p[i] = p[i + 3];
+	p[i + 3] = t;
+	t = p[i + 1];
+	p[i + 1] = p[i + 2];
+	p[i + 2] = t;
+    }
+}
+
+/* Returns 1 with *h filled in for the next page, 0 at the clean end of
+ * the stream, -1 on a malformed stream. */
 static int read_cups_header(FILE *f, cups_page_header2_t *h)
 {
     unsigned char *buf = (unsigned char *)h;
-    size_t hdrlen = 0;		/* total bytes: sync + header */
-    size_t bodyoff = 0;		/* where the struct starts in buf/file */
-    unsigned sync;
-    int swapped = 0;
+    unsigned char  first[4];	/* a sync word, or MediaClass[0..3] */
+    size_t         have, hdrlen;
+    unsigned       sync;
+    int            swapped;
 
     memset(h, 0, sizeof(*h));
-    if (fread(buf, 1, 4, f) != 4)
+
+    have = read_stream(f, first, sizeof(first));
+    if (have == 0)
 	return 0; /* clean EOF */
+    if (have < sizeof(first))
+	goto truncated;
 
-    /* Parse the sync word as big-endian byte sequence. NOTE: the CUPS_*
-	 * constants are meant to be compared against a native-endian read,
-	 * so under this big-endian parse a *normal* little-endian-host
-	 * stream shows up as the REVSYNC* constant and vice versa. */
-    sync = ((unsigned)buf[0] << 24) | ((unsigned)buf[1] << 16) |
-	   ((unsigned)buf[2] << 8) | (unsigned)buf[3];
+    sync = sync_word(first);
+    hdrlen = sync_to_hdrlen(sync, &swapped);
 
-    if (sync == CUPS_RASTER_REVSYNCv1) {	/* bytes "tSaR": normal LE v1 */
-	hdrlen = 420; bodyoff = 0;
-    } else if (sync == CUPS_RASTER_SYNCv1) {	/* bytes "RaSt": BE-host v1 */
-	hdrlen = 420; bodyoff = 0; swapped = 1;
-    } else if (sync == CUPS_RASTER_REVSYNCv2) {	/* bytes "2SaR": normal LE v2 */
-	hdrlen = sizeof(cups_page_header2_t); bodyoff = 0;
-    } else if (sync == CUPS_RASTER_SYNCv2) {	/* bytes "RaS2": BE-host v2 */
-	hdrlen = sizeof(cups_page_header2_t); bodyoff = 0; swapped = 1;
-    } else if (sync == CUPS_RASTER_REVSYNC) {	/* bytes "3SaR": normal LE v3,
-						 * modern default; sync is OUTSIDE
-						 * the struct, 1800 bytes total */
-	hdrlen = 4 + sizeof(cups_page_header2_t); bodyoff = 4;
-    } else if (sync == CUPS_RASTER_SYNC) {	/* bytes "RaS3": BE-host v3 */
-	hdrlen = 4 + sizeof(cups_page_header2_t); bodyoff = 4; swapped = 1;
+    if (raster.hdrlen == 0) {
+	/* Start of stream: the sync word is mandatory and fixes the layout. */
+	if (hdrlen == 0) {
+		    error("Unknown CUPS raster sync word 0x%08x", sync);
+		    return -1;
+	}
+	raster.hdrlen = hdrlen;
+	raster.swapped = swapped;
+	have = 0;
+    } else if (hdrlen != 0) {
+	/* Tolerated: a producer that repeats the sync word in front of a
+	 * page.  It must still describe the same layout. */
+	if (hdrlen != raster.hdrlen || swapped != raster.swapped) {
+		    error("CUPS raster sync word changed mid-stream (0x%08x)", sync);
+		    return -1;
+	}
+	have = 0;
     } else {
-	error("Unknown CUPS raster sync word 0x%08x", sync);
-	return -1;
+	/* The usual case from page 2 on: no sync word, the bytes just read
+	 * are the start of the header struct. */
+	memcpy(buf, first, sizeof(first));
+	have = sizeof(first);
     }
 
-    /* v1/v2: sync overlaps MediaClass, struct remainder lands at buf+4.
-     * v3: sync is separate, struct lands at buf+0. */
-    if (fread(buf + (bodyoff ? 0 : 4), 1, hdrlen - 4, f) != hdrlen - 4) {
-	error("Truncated CUPS raster page header");
-	return -1;
-    }
+    if (read_stream(f, buf + have, raster.hdrlen - have) != raster.hdrlen - have)
+	goto truncated;
 
-    if (swapped) {
-	unsigned i, *w;
-	for (i = 0, w = (unsigned *)(buf + 256); i < (hdrlen - bodyoff - 256)/4; i++, w++)
-	    *w = ((*w >> 24) & 0xff) | ((*w >> 8) & 0xff00) |
-		 ((*w << 8) & 0xff0000) | ((*w << 24) & 0xff000000);
-    }
+    if (raster.swapped)
+	swap_words(buf + 256, raster.hdrlen - 256);
     return 1;
+
+truncated:
+    error("Truncated CUPS raster page header at stream byte %llu", raster_pos);
+    return -1;
 }
 
 /* lxxx74->pix is initialized from lxx74_print_page() with empty scanlines corresponding to
@@ -510,9 +583,6 @@ static void initialize_pens_and_pixbuf(lxx74_device_t *lxx74)
     
     pix->y = - pix->height;
 
-    pix->own = lxx74_malloc((pix->maxheight + 7) / 8);
-    bzero(pix->own, (pix->maxheight + 7) / 8);
-
     /* nil pointers count as empty scan lines. */
     pix->scan = lxx74_malloc(pix->maxheight * sizeof(byte*));
     bzero(pix->scan, pix->maxheight * sizeof(byte*));
@@ -524,71 +594,20 @@ static void finalize_pixbuf(lxx74_device_t *lxx74)
 
     if (pix) {
 	byte **scan = pix->scan;
-	byte *own = pix->own;;
-    
-	if (own && scan) {
-	    int n;
-	    for (n=0; n<pix->maxheight; ++n)
-		if (scan[n] && bitmap_test(own, n))
-		    lxx74_free(scan[n]);
-	}
-	
-	if (own)
-	    lxx74_free(own);
+	int n;
 
-	if (scan)
-	    lxx74_free(scan);
+	if (scan) {
+		    for (n = 0; n < pix->maxheight; ++n)
+			if (scan[n])
+				    lxx74_free(scan[n]);
+		    lxx74_free(scan);
+	}
 
 	lxx74_free(pix);
 	lxx74->pix = 0;
     }
 }
 
-/* Shift bits n positions toward lower bit addresses. */
-/* The evacuated positions are zeroed. */
-/* Map has maxbit bits, numbered 0 .. (maxbit-1). */
-static void bitmap_shift_down(byte *map, int n, int maxbit)
-{
-    byte *source, *dest, *last_source, *last_dest;
-    long buffer; /* large enough to hold two bytes */
-
-    if (n < 0)
-	n = 0;
-    
-    if (n > maxbit)
-	n = maxbit;
-
-    /* The bits to keep are in these bytes */
-    source      = & map[n >> 3];
-    last_source = & map[(maxbit - 1) >> 3];
-
-    /* Substract n from each index above */
-    dest        = & map[0];
-    last_dest   = & map[(maxbit - n - 1) >> 3];
-
-    /* If n == maxbit we could need this test. */
-    if (source <= last_source)
-	buffer = *source++;
-    else
-	buffer = 0;
-
-    /* we only need the lower bits of n from now on */
-    n &= 7;
-    
-    while (dest <= last_dest) {
-
-	if (source <= last_source)
-	    buffer = (buffer << 8) | *source++;
-	else
-	    buffer = buffer << 8;
-
-	*dest++ = 0xff & (buffer >> n);
-    }
-
-    while (dest <= last_source)
-	*dest++ = 0;    
-}
-	
 /* g e t _ s c a n l i n e s */
 /* ------------------------- */
 
@@ -601,8 +620,6 @@ static int get_scanlines(lxx74_device_t *lxx74)
     int code = 0;
     pixbuf_t *pix = lxx74->pix;
     byte **scan = pix->scan;
-    byte *own = pix->own;
-
     while (pix->height < pix->maxheight) {
 	int x;
 	int y = pix->y + pix->height; /* scanline y coordinate */
@@ -610,17 +627,14 @@ static int get_scanlines(lxx74_device_t *lxx74)
 
 	if (y < lxx74->height) {      /* within the end of the page */
 
-	    if (bitmap_test(own, n)) {
-		/* Should never happen. Remove old scanline from earlier round */
-		if (scan[n]) {
-		    if (!lxx74->scanbuf)
-			lxx74->scanbuf = scan[n]; /* Keep one buffer handy */
-		    else
-			lxx74_free(scan[n]);
-		}
-		bitmap_clear(own, n);
-	    }
-	    scan[n] = 0;
+	    if (scan[n]) {
+		/* Should never happen: a scanline from an earlier round. */
+		if (!lxx74->scanbuf)
+			    lxx74->scanbuf = scan[n]; /* Keep one buffer handy */
+		else
+			    lxx74_free(scan[n]);
+		scan[n] = 0;
+    }
 
 	    if (! lxx74->scanbuf) /* Make sure we have a buffer */
 		lxx74->scanbuf = lxx74_malloc(lxx74->bytesperline);
@@ -639,8 +653,7 @@ static int get_scanlines(lxx74_device_t *lxx74)
 	    if (x == lxx74->bytesperline)
 		scan[n] = 0;
 	    else {
-		bitmap_set(own, n);
-		lxx74->scanbuf = 0;
+		lxx74->scanbuf = 0; /* now owned by the pixbuf */
 		retcode = 1;
 
 		/* When using the 'bitcmyk' driver, ghostscript sometimes produce black by
@@ -664,10 +677,7 @@ static int get_scanlines(lxx74_device_t *lxx74)
 	else {
 	    /* Beyond the end of the page, nil pointers count as empty scanlines. */
 	    if (scan[n]) {
-		if (bitmap_test(own, n)) {
-		    bitmap_clear(own, n); /* Should never happen */
-		    lxx74_free(scan[n]);
-		}
+		lxx74_free(scan[n]); /* Should never happen */
 		scan[n] = 0;
 	    }
 	}
@@ -696,7 +706,6 @@ static int feed_scanlines(lxx74_device_t *lxx74)
 {
     pixbuf_t *pix = lxx74->pix;
     byte **scan = pix->scan;
-    byte *own = pix->own;
     pen_t *pens = lxx74->pens;
 
     while (1) {
@@ -768,18 +777,14 @@ static int feed_scanlines(lxx74_device_t *lxx74)
 	    int n;
 	    
 	    for (n = 0; n < dn; ++n)
-		if (scan[n] && bitmap_test(own, n)) {
-		    bitmap_clear(own, n);
-		    lxx74_free(scan[n]);
-		    scan[n] = 0;
+		if (scan[n]) {
+			    lxx74_free(scan[n]);
+			    scan[n] = 0;
 		}
-	    
+    
 	    pix->y += dn;
 	    pix->height -= dn;
-	    if (pix->height) {
-		bitmap_shift_down(own, dn, pix->height);
-		memmove(scan, &scan[dn], pix->height * sizeof(byte*));
-	    }
+	    memmove(scan, &scan[dn], pix->height * sizeof(byte*));
 	    bzero(&scan[pix->height], dn * sizeof(byte*));
 
 	    // Since we had dn <= pix->height (equal because dn can increment once after
@@ -1369,6 +1374,15 @@ static int validate_page_header(cups_page_header2_t *h)
 	return -1;
     }
 
+    /* read_cups_header() finds the next page right after cupsHeight raw
+     * lines, and there is no decompressor: compressed pixel data would print
+     * garbage and desynchronise every following page. */
+    if (h->cupsCompression != 0) {
+	error("Bad page header: cupsCompression %u unsupported (need 0 = none)",
+	      h->cupsCompression);
+	return -1;
+    }
+
     if (bpl != exp) {
 	error("Bad page header: cupsBytesPerLine %u != expected %u for width %u",
 	      bpl, exp, w);
@@ -1454,10 +1468,6 @@ static int lxx74_print_page(lxx74_device_t *lxx74, FILE *f)
     lxx74->width = cups_header->cupsWidth;
     lxx74->height = cups_header->cupsHeight;
     lxx74->bytesperline = cups_header->cupsBytesPerLine;
-    if (lxx74->pix)
-	finalize_pixbuf(lxx74);
-    initialize_pens_and_pixbuf(lxx74);
-
     if (cups_header->cupsColorSpace == CUPS_CSPACE_K){
 	lxx74->mono = 1;
 	lxx74->bytesperline *= 4;
@@ -1474,9 +1484,7 @@ static int lxx74_print_page(lxx74_device_t *lxx74, FILE *f)
     
     code = setjmp(errorjmp);
     if (!code) {
-	/* The header-parsing section above already allocated a pixbuf;
-	 * release it before re-initializing (avoids leaking one per page). */
-	finalize_pixbuf(lxx74);
+	/* lxx74->pix is nil here: the previous page finalized its pixbuf. */
 	initialize_pens_and_pixbuf(lxx74);
 
 	get_scanlines(lxx74);
@@ -1583,7 +1591,7 @@ static int lxx74_get_bits(lxx74_device_t *lxx74, int y, byte *buffer, byte **buf
 {
     int got;
     
-    if (newpage) debug("Starting page at byte %jd", (intmax_t)ftell(stdin));
+    if (newpage) debug("Starting page at raster byte %llu", raster_pos);
     newpage = 0;
 
     if (lxx74->mono){
@@ -1597,7 +1605,7 @@ static int lxx74_get_bits(lxx74_device_t *lxx74, int y, byte *buffer, byte **buf
 		return -1;
 	}
 
-	got = fread(buffer, 1, blks, stdin);
+	got = (int)read_stream(stdin, buffer, blks);
 
 	if (got < 0)
 	    return got;
@@ -1624,7 +1632,7 @@ static int lxx74_get_bits(lxx74_device_t *lxx74, int y, byte *buffer, byte **buf
 	return 0;
     }
 
-    got = fread(buffer, 1, lxx74->bytesperline, stdin);
+    got = (int)read_stream(stdin, buffer, lxx74->bytesperline);
 
     if (got < 0)
 	return got;
